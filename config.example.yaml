@@ -1,7 +1,7 @@
 # Resource monitor. Copy to config.yaml (on a server: /etc/resource-monitor/config.yaml).
 # After a change: sudo resource-monitor check-config && sudo systemctl restart resource-monitor
 # The same file can be JSON (config.json, with -c).
-# Secrets are not written here: TELEGRAM_BOT_TOKEN, PING_KEY and WATCHDOG_URL are in secrets.env.
+# Secrets are not written here: TELEGRAM_BOT_TOKEN, PING_KEY, API_KEY and WATCHDOG_URL are in secrets.env.
 # Durations: 30s, 5m, 1h30m, 1d, 1w.
 
 # server_name: my-server      # default: the host name
@@ -15,6 +15,11 @@ telegram:
 http:                         # where jobs send their signals
   listen: 127.0.0.1           # only this server. Signals carry a key, but there is no encryption.
   port: 8085
+  # public_url: http://10.0.0.1:8085   # only if jobs reach the monitor under another address
+
+# A summary of the server every day. Without 'report' none is sent.
+# report: "0 8 * * *"
+# report_timezone: Europe/Nicosia
 
 # metric: cpu_percent, memory_percent, swap_percent, load_per_cpu (5 minute load divided by the cores),
 #         disk_percent, inode_percent (these two need 'path')

@@ -1,5 +1,6 @@
 //! A small resource monitor with alerts by Telegram.
 
+mod api;
 mod checks;
 mod config;
 mod core;
@@ -7,6 +8,7 @@ mod http;
 mod metrics;
 mod rules;
 mod telegram;
+mod views;
 
 use std::{
     path::PathBuf,
@@ -54,11 +56,13 @@ pub struct App {
     core: Arc<Mutex<Core>>,
     pub outbox: Arc<Notify>,
     pub ping_key: Arc<str>,
+    /// Without it the REST API is closed.
+    pub api_key: Option<Arc<str>>,
 }
 
 impl App {
     pub fn new(core: Core, ping_key: String) -> Self {
-        Self { core: Arc::new(Mutex::new(core)), outbox: Arc::default(), ping_key: ping_key.into() }
+        Self { core: Arc::new(Mutex::new(core)), outbox: Arc::default(), ping_key: ping_key.into(), api_key: None }
     }
 
     pub fn core(&self) -> MutexGuard<'_, Core> {
@@ -116,7 +120,12 @@ async fn serve(config: Arc<Config>, arguments: &Arguments) -> Result<(), String>
     if let Ok(booted) = sysinfo::System::boot_time() {
         core.boot(booted, now());
     }
-    let app = App::new(core, key);
+    let mut app = App::new(core, key);
+    match secret(arguments, "API_KEY") {
+        Ok(api_key) if api_key.len() >= 16 => app.api_key = Some(api_key.into()),
+        Ok(_) => return Err("API_KEY must be at least 16 characters".into()),
+        Err(_) => info!("the REST API is closed: no API_KEY"),
+    }
 
     tokio::spawn(telegram::deliver(app.clone(), telegram.clone()));
     if config.telegram.commands {
@@ -144,6 +153,12 @@ async fn serve(config: Arc<Config>, arguments: &Arguments) -> Result<(), String>
             core.measure(&values, now());
             core.services(&services, now());
             core.expire(now());
+        }
+        if app.core().report_due(now()) {
+            let snapshot = metrics::snapshot(&config).await;
+            let mut core = app.core();
+            let report = views::status(&core, &snapshot, now());
+            core.send(&report, now());
         }
         app.outbox.notify_one();
         // Tells an outside service that the monitor is alive, because it cannot report its own death.
@@ -192,12 +207,14 @@ async fn run(arguments: Arguments) -> Result<(), String> {
                 config.checks.len()
             );
         }
-        Task::Status => println!("{}", metrics::overview(&config).await.join("\n")),
+        Task::Status => {
+            let snapshot = metrics::snapshot(&config).await;
+            println!("{}", serde_json::to_string_pretty(&snapshot).map_err(|e| e.to_string())?);
+        }
         Task::Urls => {
             let key = ping_key(&arguments)?;
-            let address = std::net::SocketAddr::new(config.http.listen, config.http.port);
             for check in &config.checks {
-                println!("{}: http://{address}/ping/{key}/{}", check.name, check.name);
+                println!("{}: {}/ping/{key}/{}", check.name, config.base_url(), check.name);
             }
         }
         Task::TestMessage => {

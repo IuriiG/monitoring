@@ -2,13 +2,12 @@
 
 use std::{process::Stdio, time::Duration};
 
-use sysinfo::System;
+use serde::Serialize;
+use sysinfo::{ProcessesToUpdate, System};
 use tokio::{process::Command, time::timeout};
 use tracing::warn;
 
 use crate::config::{Config, Metric, Threshold};
-
-const GIB: f64 = 1_073_741_824.0;
 
 struct Filesystem {
     percent: f64,
@@ -73,49 +72,115 @@ impl Sampler {
     }
 }
 
-/// The resource lines of the status message.
-pub async fn overview(config: &Config) -> Vec<String> {
-    // Its own sampler, so this does not shorten the time over which the alerts average the CPU.
-    let mut sampler = match Sampler::new() {
-        Ok(sampler) => sampler,
-        Err(e) => return vec![e],
+#[derive(Debug, Default, Serialize)]
+pub struct Usage {
+    pub percent: f64,
+    pub used_bytes: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Disk {
+    pub path: String,
+    /// None: cannot be read.
+    pub percent: Option<f64>,
+    pub inode_percent: Option<f64>,
+    pub free_bytes: Option<f64>,
+}
+
+/// The resources of this server at one moment, for /status and the API.
+#[derive(Debug, Default, Serialize)]
+pub struct Snapshot {
+    pub cpu_percent: f64,
+    pub cores: usize,
+    /// 1, 5 and 15 minutes.
+    pub load: Option<[f64; 3]>,
+    pub memory: Usage,
+    pub swap: Usage,
+    pub disks: Vec<Disk>,
+    pub uptime_seconds: Option<u64>,
+    /// Ubuntu and Debian ask for this after some updates.
+    pub reboot_required: bool,
+    /// systemd units in the state "failed", also those that are not watched.
+    pub failed_units: Vec<String>,
+}
+
+pub async fn snapshot(config: &Config) -> Snapshot {
+    let mut snapshot = Snapshot {
+        reboot_required: std::path::Path::new("/var/run/reboot-required").exists(),
+        failed_units: failed_units().await,
+        uptime_seconds: System::uptime().ok(),
+        load: System::load_average().ok().map(|l| [l.one, l.five, l.fifteen]),
+        ..Snapshot::default()
     };
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    sampler.refresh();
-    let system = &sampler.0;
-    let total = system.total_memory();
-    let used = total.saturating_sub(system.available_memory());
-    let mut lines = vec![
-        format!("CPU: {:.0}% of {} cores", system.global_cpu_usage(), system.cpus().len()),
-        format!("Memory: {:.0}% ({:.1} of {:.1} GiB)", percent_of(used, total), used as f64 / GIB, total as f64 / GIB),
-        format!(
-            "Swap: {:.0}% of {:.1} GiB",
-            percent_of(system.used_swap(), system.total_swap()),
-            system.total_swap() as f64 / GIB
-        ),
-    ];
-    if let Ok(load) = System::load_average() {
-        lines.insert(1, format!("Load: {:.2} {:.2} {:.2}", load.one, load.five, load.fifteen));
+    // Its own sampler, so this does not shorten the time over which the alerts average the CPU.
+    if let Ok(mut sampler) = Sampler::new() {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        sampler.refresh();
+        let system = &sampler.0;
+        let usage = |used, total| Usage { percent: percent_of(used, total), used_bytes: used, total_bytes: total };
+        snapshot.cpu_percent = f64::from(system.global_cpu_usage());
+        snapshot.cores = system.cpus().len();
+        let total = system.total_memory();
+        snapshot.memory = usage(total.saturating_sub(system.available_memory()), total);
+        snapshot.swap = usage(system.used_swap(), system.total_swap());
     }
     let mut paths: Vec<&str> = config.thresholds.iter().filter_map(|r| r.path.as_deref()).collect();
     paths.push("/");
     paths.sort_unstable();
     paths.dedup();
-    for path in paths {
-        lines.push(match filesystem(path) {
-            Some(disk) => format!(
-                "Disk {path}: {:.0}% ({:.1} GiB free), inodes {:.0}%",
-                disk.percent,
-                disk.free_bytes / GIB,
-                disk.inode_percent
-            ),
-            None => format!("Disk {path}: cannot be read"),
-        });
+    snapshot.disks = paths
+        .into_iter()
+        .map(|path| {
+            let found = filesystem(path);
+            Disk {
+                path: path.into(),
+                percent: found.as_ref().map(|d| d.percent),
+                inode_percent: found.as_ref().map(|d| d.inode_percent),
+                free_bytes: found.as_ref().map(|d| d.free_bytes),
+            }
+        })
+        .collect();
+    snapshot
+}
+
+async fn failed_units() -> Vec<String> {
+    let command = Command::new("systemctl")
+        .args(["list-units", "--state=failed", "--plain", "--no-legend", "--no-pager"])
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match timeout(Duration::from_secs(10), command).await {
+        Ok(Ok(output)) => String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .take(20)
+            .map(Into::into)
+            .collect(),
+        _ => Vec::new(),
     }
-    if let Ok(up) = System::uptime() {
-        lines.push(format!("Up: {}d {}h {}m", up / 86400, up % 86400 / 3600, up % 3600 / 60));
-    }
-    lines
+}
+
+pub struct Process {
+    pub name: String,
+    pub cpu_percent: f64,
+    pub memory_bytes: u64,
+}
+
+/// All processes, without their command lines: those can hold passwords.
+pub async fn processes() -> Vec<Process> {
+    let Ok(mut system) = System::new() else { return Vec::new() };
+    system.refresh_processes(ProcessesToUpdate::All, true);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    system.refresh_processes(ProcessesToUpdate::All, true);
+    let processes = system.processes().values().filter(|p| p.thread_kind().is_none());
+    processes
+        .map(|p| Process {
+            name: p.name().to_string_lossy().into_owned(),
+            cpu_percent: f64::from(p.cpu_usage()),
+            memory_bytes: p.memory(),
+        })
+        .collect()
 }
 
 /// systemd units with their state: "active", "inactive", "failed", ... or "unknown".
@@ -157,6 +222,8 @@ mod tests {
         assert!(values[..5].iter().all(Option::is_some), "{values:?}");
         assert!(values[1].unwrap() > 0.0 && values[4].unwrap() > 0.0);
         assert_eq!(values[5], None);
-        assert!(overview(&config).await.iter().any(|l| l.starts_with("Memory:")));
+        let snapshot = snapshot(&config).await;
+        assert!(snapshot.memory.total_bytes > 0 && snapshot.cores > 0);
+        assert!(processes().await.iter().any(|p| p.memory_bytes > 0));
     }
 }

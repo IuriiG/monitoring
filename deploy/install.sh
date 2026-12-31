@@ -32,6 +32,10 @@ if [ ! -s "$secrets" ]; then
   key=$(head -c 24 /dev/urandom | base64 | tr '+/' '-_')
   (umask 077; printf 'TELEGRAM_BOT_TOKEN=%s\nPING_KEY=%s\n' "$token" "$key" > "$secrets")
 fi
+if ! grep -q '^API_KEY=' "$secrets"; then   # also for an installation from before the REST API
+  [ -z "$(tail -c1 "$secrets")" ] || echo >> "$secrets"   # a file edited by hand may end without a new line
+  printf 'API_KEY=%s\n' "$(head -c 24 /dev/urandom | base64 | tr '+/' '-_')" >> "$secrets"
+fi
 
 if [ -n "${1:-}" ]; then
   [ ! -f "$config" ] || cp -p "$config" "$config.old"

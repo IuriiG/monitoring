@@ -24,9 +24,22 @@ pub struct CheckState {
     pub started: Option<f64>,
     /// When the next success is expected.
     pub due: Option<f64>,
+    pub n_pings: u64,
+    pub last_ping: Option<f64>,
+    /// The newest signals, oldest first.
+    pub log: Vec<Ping>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+pub const LOG_LENGTH: usize = 10;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Ping {
+    pub at: f64,
+    pub signal: Signal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Signal {
     Success,
     Start,
@@ -51,6 +64,11 @@ pub fn next_due(check: &Check, after: f64) -> Option<f64> {
 }
 
 pub fn ping(check: &Check, state: &mut CheckState, signal: Signal, now: f64) -> Option<Event> {
+    state.n_pings += 1;
+    state.last_ping = Some(now);
+    state.log.push(Ping { at: now, signal });
+    let excess = state.log.len().saturating_sub(LOG_LENGTH);
+    state.log.drain(..excess);
     if signal == Signal::Log {
         return None;
     }
@@ -116,6 +134,13 @@ pub fn pause(state: &mut CheckState) {
     state.status = Status::Paused;
     state.started = None;
     state.due = None;
+}
+
+/// Sets the expected time again after the schedule of a check has changed.
+pub fn reschedule(check: &Check, state: &mut CheckState) {
+    if state.status == Status::Up {
+        state.due = state.last_success.and_then(|last| next_due(check, last));
+    }
 }
 
 /// After a pause the check waits for its next signal.

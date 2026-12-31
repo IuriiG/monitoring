@@ -4,10 +4,10 @@ use std::{collections::HashSet, path::Path, str::FromStr};
 
 use chrono_tz::Tz;
 use croner::Cron;
-use serde::{Deserialize, Deserializer, de::Error};
+use serde::{Deserialize, Deserializer, Serialize, de::Error};
 
 /// Seconds, written as 90, "30s", "5m", "1h30m", "2d" or "1w".
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
 pub struct Seconds(pub u64);
 
 impl<'de> Deserialize<'de> for Seconds {
@@ -32,7 +32,7 @@ impl<'de> Deserialize<'de> for Seconds {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// The name in the messages. Default: the host name, so one file can serve many servers.
@@ -51,9 +51,13 @@ pub struct Config {
     pub services: Vec<String>,
     #[serde(default)]
     pub checks: Vec<Check>,
+    /// A cron expression: when to send a summary of the server. Without it none is sent.
+    pub report: Option<String>,
+    #[serde(default = "utc")]
+    pub report_timezone: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Telegram {
     pub chat_ids: Vec<i64>,
@@ -62,16 +66,18 @@ pub struct Telegram {
     pub commands: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Http {
     pub listen: std::net::IpAddr,
     pub port: u16,
+    /// The start of the addresses that the API gives out, if jobs reach the monitor by another name.
+    pub public_url: Option<String>,
 }
 
 impl Default for Http {
     fn default() -> Self {
-        Self { listen: [127, 0, 0, 1].into(), port: 8085 }
+        Self { listen: [127, 0, 0, 1].into(), port: 8085, public_url: None }
     }
 }
 
@@ -99,7 +105,7 @@ impl Metric {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Threshold {
     pub name: String,
@@ -120,7 +126,7 @@ impl Threshold {
 }
 
 /// A job that must report, like a check of healthchecks.io: every `period` or on a `cron` schedule.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Check {
     pub name: String,
@@ -132,9 +138,60 @@ pub struct Check {
     pub grace: Seconds,
 }
 
+impl Config {
+    /// The address at which jobs of this server reach the monitor.
+    pub fn base_url(&self) -> String {
+        if let Some(url) = &self.http.public_url {
+            return url.trim_end_matches('/').into();
+        }
+        let listen = if self.http.listen.is_unspecified() { [127, 0, 0, 1].into() } else { self.http.listen };
+        format!("http://{}", std::net::SocketAddr::new(listen, self.http.port))
+    }
+
+    pub fn report_schedule(&self) -> Option<(Cron, Tz)> {
+        Some((cron(self.report.as_deref()?)?, self.report_timezone.parse().ok()?))
+    }
+}
+
+fn cron(text: &str) -> Option<Cron> {
+    (text.split_whitespace().count() == 5).then(|| Cron::from_str(text).ok()).flatten()
+}
+
+pub fn valid_name(name: &str) -> bool {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    !name.is_empty() && name.len() <= 64 && name.chars().all(allowed)
+}
+
 impl Check {
+    /// Everything that must hold for a check, from the file or from the API.
+    pub fn validate(&self) -> Result<(), String> {
+        let name = &self.name;
+        if !valid_name(name) {
+            return Err(format!("check name {name:?}: use 1 to 64 letters, digits, '-' or '_'"));
+        }
+        // The API stores and shows these, so their length has a limit.
+        if self.cron.as_ref().is_some_and(|c| c.len() > 100) || self.timezone.len() > 64 {
+            return Err(format!("{name}: 'cron' or 'timezone' is too long"));
+        }
+        if self.period.is_some() == self.cron.is_some() {
+            return Err(format!("{name}: set exactly one of 'period' and 'cron'"));
+        }
+        if self.period == Some(Seconds(0)) {
+            return Err(format!("{name}: 'period' must be longer than 0"));
+        }
+        if self.timezone.parse::<Tz>().is_err() {
+            return Err(format!("{name}: unknown time zone {:?}", self.timezone));
+        }
+        if let Some(text) = &self.cron
+            && self.schedule().is_none()
+        {
+            return Err(format!("{name}: not a cron expression with 5 fields: {text:?}"));
+        }
+        Ok(())
+    }
+
     pub fn schedule(&self) -> Option<(Cron, Tz)> {
-        Some((Cron::from_str(self.cron.as_deref()?).ok()?, self.timezone.parse().ok()?))
+        Some((cron(self.cron.as_deref()?)?, self.timezone.parse().ok()?))
     }
 }
 
@@ -155,8 +212,7 @@ fn default_state_file() -> String {
 }
 
 fn plain_name(kind: &str, name: &str, seen: &mut HashSet<String>) -> Result<(), String> {
-    let allowed = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
-    if name.is_empty() || name.len() > 64 || !name.chars().all(allowed) {
+    if !valid_name(name) {
         return Err(format!("{kind} name {name:?}: use 1 to 64 letters, digits, '-' or '_'"));
     }
     if !seen.insert(name.into()) {
@@ -214,22 +270,14 @@ impl Config {
         }
         let mut seen = HashSet::new();
         for check in &self.checks {
-            let name = &check.name;
-            plain_name("check", name, &mut seen)?;
-            if check.period.is_some() == check.cron.is_some() {
-                return Err(format!("{name}: set exactly one of 'period' and 'cron'"));
-            }
-            if check.period == Some(Seconds(0)) {
-                return Err(format!("{name}: 'period' must be longer than 0"));
-            }
-            if check.timezone.parse::<Tz>().is_err() {
-                return Err(format!("{name}: unknown time zone {:?}", check.timezone));
-            }
-            if let Some(cron) = &check.cron
-                && (cron.split_whitespace().count() != 5 || check.schedule().is_none())
-            {
-                return Err(format!("{name}: not a cron expression with 5 fields: {cron:?}"));
-            }
+            plain_name("check", &check.name, &mut seen)?;
+            check.validate()?;
+        }
+        if self.report.is_some() && self.report_schedule().is_none() {
+            return Err("'report' must be a cron expression with 5 fields, 'report_timezone' a time zone".into());
+        }
+        if self.http.public_url.as_ref().is_some_and(|u| !u.starts_with("http://") && !u.starts_with("https://")) {
+            return Err("'public_url' must start with http:// or https://".into());
         }
         Ok(())
     }

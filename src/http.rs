@@ -54,8 +54,9 @@ pub fn router(app: App) -> Router {
     Router::new()
         .route("/ping/{key}/{name}", get(plain).post(plain))
         .route("/ping/{key}/{name}/{signal}", get(signalled).post(signalled))
+        .with_state(app.clone())
+        .merge(crate::api::router(app))
         .layer(DefaultBodyLimit::max(1024 * 1024))
-        .with_state(app)
 }
 
 #[cfg(test)]

@@ -55,9 +55,53 @@ encrypted: do not open the port to the internet.
 
 ## Telegram commands
 
-`/status` `/checks` `/alerts` `/mute 2h` `/unmute` `/pause NAME` `/resume NAME`
+| Command | Answer |
+|---|---|
+| `/status` | resources with bars, active alerts, services, a count of the jobs, failed systemd units, waiting restart |
+| `/alerts` | what is wrong now, and all limits |
+| `/checks`, `/checks TEXT` | all jobs, the worst first; only those whose name contains TEXT |
+| `/check NAME` | one job: schedule, last success, newest signals |
+| `/history` | the newest alerts and recoveries |
+| `/top` | processes with the most memory and CPU (names only, no command lines) |
+| `/mute 2h`, `/unmute` | hold alerts for a time |
+| `/pause NAME`, `/resume NAME` | stop expecting a job |
 
 Only the chats in `chat_ids` are answered. In a group, every member of the group can use them.
+For a daily summary set `report` in the file.
+
+## REST API
+
+Every request needs the header `X-Api-Key`. The key is `API_KEY` in `/etc/resource-monitor/secrets.env`;
+without it the API is closed. `install.sh` makes one.
+
+| Request | What it does |
+|---|---|
+| `GET /api/v3/checks/` | all jobs |
+| `POST /api/v3/checks/` | create a job; with `"unique": ["slug"]` change it if it exists |
+| `GET`, `POST`, `DELETE /api/v3/checks/SLUG` | read, change, delete |
+| `POST /api/v3/checks/SLUG/pause`, `.../resume` | stop expecting it, expect it again |
+| `GET /api/v3/checks/SLUG/pings/` | the newest 10 signals |
+| `GET /api/v1/status` | resources, services, active alerts, newest events |
+| `POST /api/v1/notify` | send a message: `{"title": "...", "message": "...", "level": "info"}` |
+
+`/api/v3/` follows the [management API of healthchecks.io](https://healthchecks.io/docs/api/) with these
+differences: the identifier of a job is its slug; the fields are `name`, `slug`, `tags`, `desc`,
+`timeout`, `grace`, `schedule`, `tz` and `unique` (`channels` and others are ignored). Jobs of the
+configuration file can be read and paused, not changed. `level` is `info`, `success`, `warning` or `error`.
+
+```bash
+KEY=...   # API_KEY
+curl -sS -H "X-Api-Key: $KEY" --json '{"slug": "import", "timeout": 86400, "grace": 3600, "unique": ["slug"]}' \
+  http://127.0.0.1:8085/api/v3/checks/
+curl -sS -H "X-Api-Key: $KEY" http://127.0.0.1:8085/api/v1/status
+curl -sS -H "X-Api-Key: $KEY" --json '{"title": "New list", "message": "12 rows", "level": "success"}' \
+  http://127.0.0.1:8085/api/v1/notify
+```
+
+A real script should not put the key in the command line, where other users can see it:
+`printf 'header = "X-Api-Key: %s"\n' "$KEY" | curl --config - ...`.
+
+To use it from the data project, see [docs/data-project.md](docs/data-project.md).
 
 ## When the whole server is down
 
