@@ -5,7 +5,7 @@ use std::fmt::Write;
 
 use crate::{
     checks::{self, CheckState},
-    config::{Check, Config, Metric},
+    config::{Check, Metric},
     core::{Core, stamp},
     metrics::{Disk, Process, Snapshot},
 };
@@ -39,8 +39,9 @@ fn ago(at: f64, now: f64) -> String {
 }
 
 fn bar(percent: f64) -> String {
-    let full = ((percent / 10.0).round() as usize).min(10);
-    format!("{}{}", "█".repeat(full), "░".repeat(10 - full))
+    // Eight blocks: a line of the table then fits on a phone.
+    let full = ((percent / 12.5).round() as usize).min(8);
+    format!("{}{}", "█".repeat(full), "░".repeat(8 - full))
 }
 
 /// One line of the resource table. The mark shows that an alert of this kind is active.
@@ -358,18 +359,38 @@ pub fn plain(html: &str) -> String {
     text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 }
 
-pub fn help(config: &Config) -> String {
+/// /help: what the monitor does on this server, and the commands.
+pub fn help(core: &Core) -> String {
+    let config = &core.config;
+    let jobs = core.all_checks().count();
+    let report = match &config.report {
+        Some(cron) => format!("on schedule <code>{}</code> ({})", escape(cron), escape(&config.report_timezone)),
+        None => "off".into(),
+    };
     format!(
-        "<b>{}</b>\n\n\
-         /status – resources, alerts and services\n\
+        "🤖 <b>Resource monitor of {}</b>\n\n\
+         <b>I send a message by myself when</b>\n\
+         • CPU, memory, disk or another resource crosses its limit, and when it is normal again\n\
+         • a watched service stops\n\
+         • a job reports a failure, or does not report in time\n\
+         • the server was restarted\n\n\
+         <b>Ask me</b>\n\
+         /status – the whole server on one screen\n\
          /alerts – what is wrong now, and the limits\n\
          /checks – all jobs; /checks backup filters\n\
          /check NAME – one job with its signals\n\
          /history – newest alerts and recoveries\n\
-         /top – processes with the most memory and CPU\n\
-         /mute 2h · /unmute – hold alerts\n\
-         /pause NAME · /resume NAME – stop expecting a job",
-        escape(&config.server_name)
+         /top – what uses the most memory and CPU\n\
+         /help – this text\n\n\
+         <b>Tell me</b>\n\
+         /mute 2h – hold alerts (at most 7d)\n\
+         /unmute – send alerts again\n\
+         /pause NAME – stop expecting a job\n\
+         /resume NAME – expect it again\n\n\
+         <b>Now</b>: {} limits · {} services · {jobs} jobs · daily report {report}",
+        escape(&config.server_name),
+        config.thresholds.len(),
+        config.services.len(),
     )
 }
 
@@ -383,8 +404,8 @@ mod tests {
         for (seconds, text) in [(5.0, "5s"), (75.0, "1m"), (3700.0, "1h 1m"), (200_000.0, "2d 7h")] {
             assert_eq!(span(seconds), text);
         }
-        assert_eq!(bar(49.0), "█████░░░░░");
-        assert_eq!(bar(250.0), "██████████");
+        assert_eq!(bar(49.0), "████░░░░");
+        assert_eq!(bar(250.0), "████████");
     }
 
     #[test]
@@ -411,6 +432,7 @@ mod tests {
         assert!(check(&core, "job", 100.0).contains("🔴 fail"));
         assert!(alerts(&core, 100.0).contains("above 90% for 1m"));
         assert!(history(&core, 100.0).contains("reported a failure"));
+        assert!(help(&core).contains("1 limits · 1 services · 1 jobs · daily report off"));
     }
 
     #[test]

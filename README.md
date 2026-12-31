@@ -57,6 +57,7 @@ encrypted: do not open the port to the internet.
 
 | Command | Answer |
 |---|---|
+| `/help` | what the monitor does on this server, and all commands |
 | `/status` | resources with bars, active alerts, services, a count of the jobs, failed systemd units, waiting restart |
 | `/alerts` | what is wrong now, and all limits |
 | `/checks`, `/checks TEXT` | all jobs, the worst first; only those whose name contains TEXT |

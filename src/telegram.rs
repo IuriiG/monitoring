@@ -97,7 +97,7 @@ impl Telegram {
             ("unmute", "Send alerts again"),
             ("pause", "Stop expecting a job: /pause NAME"),
             ("resume", "Expect it again: /resume NAME"),
-            ("help", "All commands"),
+            ("help", "What this bot can do"),
         ];
         let commands: Vec<Value> = commands.iter().map(|(c, d)| json!({"command": c, "description": d})).collect();
         self.call("setMyCommands", json!({ "commands": commands }), 20).await.map(drop)
@@ -160,7 +160,7 @@ fn answer(app: &App, command: &str, argument: Option<&str>, now: f64) -> String 
                 format!("There is no job named {}. See /checks.", views::escape(name))
             }
         }
-        _ => views::help(&core.config),
+        _ => views::help(&core),
     }
 }
 
