@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Compiles and links what runs while building, because this machine has no C compiler.
+# Zig spells the target differently, so a "--target=..." from the build is left out.
+args=()
+for arg in "$@"; do [[ $arg == --target=* ]] || args+=("$arg"); done
+exec "$(dirname "$0")/../.venv/bin/python" -m ziglang cc -target x86_64-linux-gnu "${args[@]}"

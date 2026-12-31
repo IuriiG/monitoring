@@ -1,0 +1,41 @@
+# Resource monitor. Copy to config.yaml (on a server: /etc/resource-monitor/config.yaml).
+# After a change: sudo resource-monitor check-config && sudo systemctl restart resource-monitor
+# The same file can be JSON (config.json, with -c).
+# Secrets are not written here: TELEGRAM_BOT_TOKEN, PING_KEY and WATCHDOG_URL are in secrets.env.
+# Durations: 30s, 5m, 1h30m, 1d, 1w.
+
+# server_name: my-server      # default: the host name
+interval: 30s                 # how often resources and checks are looked at
+# state_file: /var/lib/resource-monitor/state.json   # under systemd it must be in that folder
+
+telegram:
+  chat_ids: [123456789]       # only these chats get alerts and may send commands
+  commands: true              # false on all but one of the servers that share one bot
+
+http:                         # where jobs send their signals
+  listen: 127.0.0.1           # only this server. Signals carry a key, but there is no encryption.
+  port: 8085
+
+# metric: cpu_percent, memory_percent, swap_percent, load_per_cpu (5 minute load divided by the cores),
+#         disk_percent, inode_percent (these two need 'path')
+# above:       alert when the value is higher
+# for:         ... for at least this long
+# clear_below: the alert ends when the value is at or below this (default: above)
+# repeat:      remind while the alert lasts (default: never)
+thresholds:
+  - {name: cpu, metric: cpu_percent, above: 90, for: 5m, clear_below: 80, repeat: 6h}
+  - {name: load, metric: load_per_cpu, above: 2, for: 10m, clear_below: 1.5}
+  - {name: memory, metric: memory_percent, above: 90, for: 5m, clear_below: 85, repeat: 6h}
+  - {name: swap, metric: swap_percent, above: 50, for: 10m, clear_below: 40}
+  - {name: disk, metric: disk_percent, path: /, above: 85, clear_below: 83, repeat: 1d}
+  - {name: inodes, metric: inode_percent, path: /, above: 85, clear_below: 83, repeat: 1d}
+
+# systemd services that must be running (not for jobs that start, work and end: use 'checks' for those)
+services: []                  # for example [ssh, docker, nginx]
+
+# Jobs that must report, like the checks of healthchecks.io. Give each either 'period' or 'cron'.
+# grace: how much later than expected a signal may come, and how long a started job may run.
+# A new check sends no alert before its first signal.
+checks:
+  - {name: backup, cron: "17 2 * * *", timezone: UTC, grace: 2h}
+  - {name: hourly-job, period: 1h, grace: 15m}
