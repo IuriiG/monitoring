@@ -24,6 +24,8 @@ pub struct CheckState {
     pub started: Option<f64>,
     /// When the next success is expected.
     pub due: Option<f64>,
+    /// Since when the first signal has been expected.
+    pub waiting_since: Option<f64>,
     pub n_pings: u64,
     pub last_ping: Option<f64>,
     /// The newest signals, oldest first.
@@ -137,16 +139,30 @@ pub fn pause(state: &mut CheckState) {
 }
 
 /// Sets the expected time again after the schedule of a check has changed.
-pub fn reschedule(check: &Check, state: &mut CheckState) {
-    if state.status == Status::Up {
-        state.due = state.last_success.and_then(|last| next_due(check, last));
+pub fn reschedule(check: &Check, state: &mut CheckState, now: f64) {
+    match state.status {
+        Status::Up => state.due = state.last_success.and_then(|last| next_due(check, last)),
+        Status::New => expect_first(check, state, now),
+        Status::Down | Status::Paused => {}
     }
 }
 
+/// If the check wants it, the first signal has a time limit as well. Called at every start and change: the limit
+/// follows the settings, but not the time of the call.
+pub fn expect_first(check: &Check, state: &mut CheckState, now: f64) {
+    if state.status != Status::New {
+        return;
+    }
+    state.waiting_since = check.expect_first.then(|| state.waiting_since.unwrap_or(now));
+    state.due = state.waiting_since.and_then(|since| next_due(check, since));
+}
+
 /// After a pause the check waits for its next signal.
-pub fn resume(state: &mut CheckState) {
+pub fn resume(check: &Check, state: &mut CheckState, now: f64) {
     if state.status == Status::Paused {
         state.status = Status::New;
+        state.waiting_since = None;
+        expect_first(check, state, now);
     }
 }
 
@@ -162,6 +178,7 @@ mod tests {
             cron: cron.map(Into::into),
             timezone: timezone.into(),
             grace: Seconds(600),
+            expect_first: false,
         }
     }
 
@@ -225,7 +242,31 @@ mod tests {
         ping(&check, &mut state, Signal::Success, 0.0);
         pause(&mut state);
         assert_eq!(expire(&check, &mut state, 1e9), None);
-        resume(&mut state);
+        resume(&check, &mut state, 1e9);
         assert_eq!(state.status, Status::New);
+        assert_eq!(expire(&check, &mut state, 2e9), None);
+    }
+
+    #[test]
+    fn first_signal_has_a_limit_if_the_check_wants_it() {
+        let mut check = check(Some(3600), None, "UTC");
+        check.expect_first = true;
+        let mut state = CheckState::default();
+        expect_first(&check, &mut state, 0.0);
+        expect_first(&check, &mut state, 3000.0); // for example a restart: the limit does not move
+        assert_eq!(expire(&check, &mut state, 4200.0), None);
+        assert_eq!(expire(&check, &mut state, 4201.0), Some(Event::Down));
+        pause(&mut state);
+        resume(&check, &mut state, 10_000.0);
+        assert_eq!(expire(&check, &mut state, 14_200.0), None);
+        check.period = Some(Seconds(7200));
+        reschedule(&check, &mut state, 10_000.0);
+        assert_eq!(expire(&check, &mut state, 17_800.0), None);
+        check.expect_first = false;
+        reschedule(&check, &mut state, 10_000.0);
+        assert_eq!(expire(&check, &mut state, 1e9), None);
+        check.expect_first = true;
+        reschedule(&check, &mut state, 20_000.0);
+        assert_eq!(expire(&check, &mut state, 27_801.0), Some(Event::Down));
     }
 }

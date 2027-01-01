@@ -136,6 +136,9 @@ pub struct Check {
     pub timezone: String,
     #[serde(default = "default_grace")]
     pub grace: Seconds,
+    /// Expect the first signal too. Otherwise a job that never runs at all gives no alert.
+    #[serde(default)]
+    pub expect_first: bool,
 }
 
 impl Config {

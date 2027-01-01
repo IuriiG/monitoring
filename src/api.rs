@@ -57,6 +57,7 @@ fn describe(core: &Core, ping_key: &str, check: &Check, now: f64) -> Value {
         "tags": api.map_or("", |a| &a.tags),
         "desc": api.map_or("", |a| &a.desc),
         "grace": check.grace.0,
+        "expect_first": check.expect_first,
         "n_pings": state.n_pings,
         "status": status,
         "started": state.started.is_some(),
@@ -90,6 +91,8 @@ struct Fields {
     grace: Option<u64>,
     schedule: Option<String>,
     tz: Option<String>,
+    /// Not in healthchecks.io: the first signal must come in time as well.
+    expect_first: Option<bool>,
     #[serde(default)]
     unique: Vec<String>,
 }
@@ -127,6 +130,9 @@ fn apply(target: &mut ApiCheck, fields: &Fields) -> Result<(), Failure> {
     if let Some(grace) = fields.grace {
         target.check.grace = Seconds(grace);
     }
+    if let Some(expect_first) = fields.expect_first {
+        target.check.expect_first = expect_first;
+    }
     if let Some(tz) = &fields.tz {
         target.check.timezone.clone_from(tz);
     }
@@ -142,7 +148,7 @@ fn apply(target: &mut ApiCheck, fields: &Fields) -> Result<(), Failure> {
 }
 
 fn store(core: &mut Core, check: ApiCheck) -> Result<(), Failure> {
-    core.put_check(check).map_err(|e| match e {
+    core.put_check(check, now()).map_err(|e| match e {
         PutError::Invalid(text) => failure(StatusCode::BAD_REQUEST, text),
         PutError::InConfiguration => {
             failure(StatusCode::FORBIDDEN, "this check is in the configuration file: change it there")
@@ -174,6 +180,7 @@ async fn create(State(app): State<App>, Json(fields): Json<Fields>) -> Result<Re
                 cron: None,
                 timezone: "UTC".into(),
                 grace: Seconds(3600),
+                expect_first: false,
             },
             title: String::new(),
             tags: String::new(),
@@ -230,7 +237,7 @@ async fn delete(State(app): State<App>, Path(slug): Path<String>) -> Result<Json
 
 fn set_paused(app: &App, slug: &str, paused: bool) -> Result<Json<Value>, Failure> {
     let mut core = app.core();
-    if !core.set_paused(slug, paused) {
+    if !core.set_paused(slug, paused, now()) {
         return Err(not_found());
     }
     let check = core.find_check(slug).ok_or_else(not_found)?;
@@ -383,6 +390,7 @@ mod tests {
                        "channels": "*", "unique": ["slug"]}"#;
         let (status, check) = call(&app, "POST", "/api/v3/checks/", "api-key", body).await;
         assert_eq!((status, &check["status"]), (201, &json!("new")), "{check}");
+        assert_eq!(check["next_ping"], Value::Null);
         assert_eq!(check["ping_url"], "http://127.0.0.1:8085/ping/ping-key/tracker-load");
         assert_eq!(call(&app, "POST", "/api/v3/checks/", "api-key", body).await.0, 200);
         let again = r#"{"slug": "tracker-load"}"#;
@@ -394,13 +402,17 @@ mod tests {
         let (_, pings) = call(&app, "GET", "/api/v3/checks/tracker-load/pings/", "api-key", "").await;
         assert_eq!(pings["pings"][0]["type"], "success");
 
+        let first = r#"{"slug": "import", "timeout": 86400, "expect_first": true}"#;
+        let (_, check) = call(&app, "POST", "/api/v3/checks/", "api-key", first).await;
+        assert!(check["expect_first"] == true && check["next_ping"].is_string(), "{check}");
+
         let cron = r#"{"schedule": "0 3 * * *", "tz": "Europe/Nicosia"}"#;
         let (_, check) = call(&app, "POST", "/api/v3/checks/tracker-load", "api-key", cron).await;
         assert_eq!((&check["schedule"], &check["timeout"]), (&json!("0 3 * * *"), &Value::Null));
         let (_, check) = call(&app, "POST", "/api/v3/checks/tracker-load/pause", "api-key", "").await;
         assert_eq!(check["status"], "paused");
         let (_, all) = call(&app, "GET", "/api/v3/checks/", "api-key", "").await;
-        assert_eq!(all["checks"].as_array().unwrap().len(), 2);
+        assert_eq!(all["checks"].as_array().unwrap().len(), 3);
         assert_eq!(call(&app, "DELETE", "/api/v3/checks/tracker-load", "api-key", "").await.0, 200);
         assert_eq!(call(&app, "DELETE", "/api/v3/checks/job", "api-key", "").await.0, 403);
     }

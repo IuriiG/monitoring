@@ -40,7 +40,7 @@ services: []                  # for example [ssh, docker, nginx]
 
 # Jobs that must report, like the checks of healthchecks.io. Give each either 'period' or 'cron'.
 # grace: how much later than expected a signal may come, and how long a started job may run.
-# A new check sends no alert before its first signal.
+# A new check sends no alert before its first signal, unless it has 'expect_first: true'.
 checks:
   - {name: backup, cron: "17 2 * * *", timezone: UTC, grace: 2h}
-  - {name: hourly-job, period: 1h, grace: 15m}
+  - {name: hourly-job, period: 1h, grace: 15m, expect_first: true}
