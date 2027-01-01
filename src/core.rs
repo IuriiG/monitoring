@@ -19,6 +19,10 @@ const HISTORY_LENGTH: usize = 50;
 const MAX_NOTICES: usize = 100; // unsent messages of the API
 const MAX_AGE: f64 = 7.0 * 86400.0; // an unsent message older than this is dropped
 const MAX_QUEUE: usize = 500;
+const MAX_DETAIL: usize = 1500; // characters of a job's own text in an alert
+/// A message that waits longer than this means that alerts do not reach anybody.
+const STUCK: f64 = 600.0;
+const REFUSED: &str = "⚠️ Telegram refused the text of one message. See /history and the log of the monitor.";
 /// So many readings in a row of "activating" and the like are no longer a normal start or stop.
 const PATIENCE: u32 = 3;
 
@@ -92,7 +96,11 @@ pub struct Core {
 impl Core {
     pub fn open(config: Arc<Config>, now: f64) -> Result<Self, String> {
         let path = PathBuf::from(&config.state_file);
-        let saved = fs::read(&path).unwrap_or_default();
+        let saved = fs::read(&path).unwrap_or_else(|e| {
+            error!("there is no saved state: {e}");
+            Vec::new()
+        });
+        let empty = saved.is_empty();
         let mut damaged = false;
         let mut state: State = match serde_json::from_slice(&saved) {
             Ok(state) => state,
@@ -112,7 +120,17 @@ impl Core {
         state.api_checks.retain(|name, _| !config.checks.iter().any(|c| &c.name == name));
         let mut core = Self { config, state, path, saved: Vec::new(), between: BTreeMap::new() };
         if damaged {
-            core.notify("⚠️ The saved state was damaged. Alerts and checks start again.".into(), now);
+            let text = "⚠️ The saved state was damaged. Alerts start again, and checks made through the API are gone: \
+                        create them again.";
+            core.notify(text.into(), now);
+        }
+        if empty {
+            let text = "ℹ️ The monitor starts without a saved state. That is normal for a new installation. Otherwise \
+                        checks made through the API are gone: create them again.";
+            core.notify(text.into(), now);
+        }
+        for check in &core.config.clone().checks {
+            checks::expect_first(check, core.state.checks.entry(check.name.clone()).or_default(), now);
         }
         core.save();
         if core.saved.is_empty() {
@@ -204,16 +222,18 @@ impl Core {
         self.save();
     }
 
-    /// False for an unknown check.
-    pub fn ping(&mut self, name: &str, signal: Signal, detail: &str, now: f64) -> bool {
+    /// `always`: also report a failure of a check that is down already. False for an unknown check.
+    pub fn ping(&mut self, name: &str, signal: Signal, detail: &str, always: bool, now: f64) -> bool {
         let Some(check) = self.find_check(name).cloned() else { return false };
         let state = self.state.checks.entry(name.into()).or_default();
-        match checks::ping(&check, state, signal, now) {
+        let which = if state.status == checks::Status::Down { "another" } else { "a" };
+        let event = checks::ping(&check, state, signal, now);
+        match event.or((always && signal == Signal::Fail).then_some(checks::Event::Down)) {
             Some(checks::Event::Up) => self.notify(format!("✅ Check <b>{name}</b> is up again"), now),
             Some(checks::Event::Down) => {
-                let mut text = format!("🔴 Check <b>{name}</b> reported a failure");
+                let mut text = format!("🔴 Check <b>{name}</b> reported {which} failure");
                 if !detail.is_empty() {
-                    let skip = detail.chars().count().saturating_sub(500);
+                    let skip = detail.chars().count().saturating_sub(MAX_DETAIL);
                     let tail: String = detail.chars().skip(skip).collect();
                     text += &format!("\n<pre>{}</pre>", escape(&tail));
                 }
@@ -235,7 +255,7 @@ impl Core {
             let why = match (state.started, state.last_success) {
                 (Some(started), _) => format!("started {} and did not finish", stamp(started)),
                 (None, Some(last)) => format!("no signal since {}", stamp(last)),
-                (None, None) => "no signal".into(),
+                (None, None) => "no signal yet".into(),
             };
             self.notify(format!("🔴 Check <b>{}</b> is down: {why}", check.name), now);
         }
@@ -243,15 +263,13 @@ impl Core {
     }
 
     /// False for an unknown check.
-    pub fn set_paused(&mut self, name: &str, paused: bool) -> bool {
-        if self.find_check(name).is_none() {
-            return false;
-        }
+    pub fn set_paused(&mut self, name: &str, paused: bool, now: f64) -> bool {
+        let Some(check) = self.find_check(name).cloned() else { return false };
         let state = self.state.checks.entry(name.into()).or_default();
         if paused {
             checks::pause(state)
         } else {
-            checks::resume(state)
+            checks::resume(&check, state, now)
         }
         self.save();
         true
@@ -278,6 +296,21 @@ impl Core {
         self.save();
     }
 
+    /// Telegram does not accept this text. A short note takes its place, so that it does not hold up later alerts.
+    /// If the note is refused as well, the text is not the reason: then everything waits, and `is_stuck` tells.
+    pub fn refused(&mut self, id: u64) {
+        if let Some(message) = self.state.outbox.iter_mut().find(|m| m.id == id) {
+            message.text = REFUSED.into();
+        }
+        self.save();
+    }
+
+    /// Alerts have been waiting for a long time, although they are not muted.
+    pub fn is_stuck(&self, now: f64) -> bool {
+        let muted = self.state.muted_until;
+        muted <= now && self.state.outbox.iter().any(|m| now - m.created.max(muted) > STUCK)
+    }
+
     /// The checks of the configuration file and those made through the API.
     pub fn all_checks(&self) -> impl Iterator<Item = &Check> {
         self.config.checks.iter().chain(self.state.api_checks.values().map(|c| &c.check))
@@ -296,7 +329,7 @@ impl Core {
     }
 
     /// Creates or changes a check of the API. Checks of the configuration file cannot be changed.
-    pub fn put_check(&mut self, check: ApiCheck) -> Result<(), PutError> {
+    pub fn put_check(&mut self, check: ApiCheck, now: f64) -> Result<(), PutError> {
         check.check.validate().map_err(PutError::Invalid)?;
         let name = check.check.name.clone();
         if self.config.checks.iter().any(|c| c.name == name) {
@@ -305,9 +338,8 @@ impl Core {
         if !self.state.api_checks.contains_key(&name) && self.state.api_checks.len() >= MAX_API_CHECKS {
             return Err(PutError::Invalid(format!("there are already {MAX_API_CHECKS} checks")));
         }
-        if let Some(state) = self.state.checks.get_mut(&name) {
-            checks::reschedule(&check.check, state);
-        }
+        let state = self.state.checks.entry(name.clone()).or_default();
+        checks::reschedule(&check.check, state, now);
         self.state.api_checks.insert(name, check);
         self.save();
         Ok(())
@@ -404,7 +436,13 @@ pub mod tests {
              thresholds: [{{name: mem, metric: memory_percent, above: 90, for: 1m}}]",
             state.display()
         );
-        Core::open(Arc::new(Config::parse(&yaml, false).unwrap()), 0.0).unwrap()
+        let mut core = Core::open(Arc::new(Config::parse(&yaml, false).unwrap()), 0.0).unwrap();
+        let first = core.pending(0.0);
+        assert!(first.len() == 1 && first[0].text.contains("without a saved state"), "{first:?}");
+        core.sent(first[0].id);
+        core.state.history.clear();
+        core.save();
+        core
     }
 
     fn texts(core: &mut Core, now: f64) -> Vec<String> {
@@ -414,8 +452,8 @@ pub mod tests {
     #[test]
     fn messages_for_checks_services_and_thresholds() {
         let mut core = core("messages");
-        core.ping("job", Signal::Fail, "disk broke", 0.0);
-        core.ping("job", Signal::Success, "", 1.0);
+        core.ping("job", Signal::Fail, "disk broke", false, 0.0);
+        core.ping("job", Signal::Success, "", false, 1.0);
         core.services(&[("x".into(), "failed".into())], 2.0);
         core.services(&[("x".into(), "failed".into())], 3.0);
         core.services(&[("x".into(), "activating".into())], 4.0);
@@ -428,14 +466,14 @@ pub mod tests {
         assert!(sent.iter().zip(expected).all(|(text, part)| text.contains(part)), "{sent:?}");
         assert!(core.rule_state("mem").is_some_and(|r| r.firing));
         assert_eq!(core.history().len(), 5);
-        assert!(!core.ping("nothing", Signal::Success, "", 0.0));
+        assert!(!core.ping("nothing", Signal::Success, "", false, 0.0));
     }
 
     #[test]
     fn state_and_queue_survive_a_restart() {
         let mut core = core("restart");
         core.boot(1000, 1000.0);
-        core.ping("job", Signal::Fail, "", 1000.0);
+        core.ping("job", Signal::Fail, "", false, 1000.0);
         let mut again = Core::open(core.config.clone(), 6000.0).unwrap();
         again.boot(1001, 6000.0); // clock correction, not a restart
         again.boot(5000, 6000.0);
@@ -444,10 +482,59 @@ pub mod tests {
     }
 
     #[test]
+    fn new_failure_of_a_check_that_is_down_is_reported_if_asked() {
+        let mut core = core("always");
+        for (detail, always) in [("first", false), ("same", false), ("news", true)] {
+            core.ping("job", Signal::Fail, detail, always, 0.0);
+        }
+        core.ping("job", Signal::Success, "", true, 1.0);
+        let sent = texts(&mut core, 1.0);
+        let expected = ["reported a failure\n<pre>first", "reported another failure\n<pre>news", "up again"];
+        assert_eq!(sent.len(), expected.len(), "{sent:?}");
+        assert!(sent.iter().zip(expected).all(|(text, part)| text.contains(part)), "{sent:?}");
+    }
+
+    #[test]
+    fn state_of_an_older_version_is_kept() {
+        let core = core("older");
+        let old = r#"{"api_checks":{"a":{"check":{"name":"a","period":60,"cron":null,"timezone":"UTC","grace":60},
+            "title":"","tags":"","desc":""}},"checks":{"a":{"status":"up","last_success":5.0,"started":null,"due":65.0,
+            "n_pings":1,"last_ping":5.0,"log":[{"at":5.0,"signal":"success"}]}},"muted_until":0.0,"outbox":[],"next_id":7}"#;
+        fs::write(&core.config.state_file, old).unwrap();
+        let mut again = Core::open(core.config.clone(), 10.0).unwrap();
+        assert!(again.pending(10.0).is_empty());
+        again.expire(126.0);
+        assert!(texts(&mut again, 126.0)[0].contains("<b>a</b> is down"));
+    }
+
+    #[test]
+    fn first_signal_of_a_check_of_the_file_can_have_a_limit() {
+        let before = core("expectfirst");
+        let mut config = (*before.config).clone();
+        config.checks[0].expect_first = true;
+        drop(Core::open(Arc::new(config.clone()), 0.0).unwrap());
+        let mut core = Core::open(Arc::new(config), 4000.0).unwrap(); // a restart does not move the limit
+        core.expire(4201.0);
+        assert_eq!(core.check_state("job").status, Status::Down);
+    }
+
+    #[test]
+    fn stuck_only_if_an_unmuted_message_waits_for_long() {
+        let mut core = core("stuck");
+        assert!(!core.is_stuck(1e6));
+        core.ping("job", Signal::Fail, "", false, 0.0);
+        assert!(!core.is_stuck(600.0) && core.is_stuck(601.0));
+        core.mute(1000.0);
+        assert!(!core.is_stuck(999.0) && !core.is_stuck(1600.0) && core.is_stuck(1601.0));
+        core.sent(core.state.outbox[0].id);
+        assert!(!core.is_stuck(1601.0));
+    }
+
+    #[test]
     fn muted_messages_wait_and_sent_messages_go() {
         let mut core = core("mute");
         core.mute(3600.0);
-        core.ping("job", Signal::Fail, "", 0.0);
+        core.ping("job", Signal::Fail, "", false, 0.0);
         assert!(core.pending(10.0).is_empty());
         let message = core.pending(3601.0).remove(0);
         core.sent(message.id);
@@ -484,20 +571,27 @@ pub mod tests {
                 cron: None,
                 timezone: "UTC".into(),
                 grace: crate::config::Seconds(60),
+                expect_first: true,
             },
             title: String::new(),
             tags: String::new(),
             desc: String::new(),
         };
-        assert!(matches!(core.put_check(new("job")), Err(PutError::InConfiguration)));
-        assert!(matches!(core.put_check(new("a b")), Err(PutError::Invalid(_))));
-        core.put_check(new("extra")).unwrap();
-        core.ping("extra", Signal::Success, "", 0.0);
+        assert!(matches!(core.put_check(new("job"), 0.0), Err(PutError::InConfiguration)));
+        assert!(matches!(core.put_check(new("a b"), 0.0), Err(PutError::Invalid(_))));
+        core.put_check(new("extra"), 0.0).unwrap();
+        core.ping("extra", Signal::Success, "", false, 0.0);
         let mut again = Core::open(core.config.clone(), 0.0).unwrap();
         again.expire(121.0);
         assert_eq!(again.check_state("extra").status, Status::Down);
+        again.put_check(new("silent"), 200.0).unwrap();
+        again.put_check(new("silent"), 250.0).unwrap(); // the same again: its limit does not move
+        again.expire(320.0);
+        assert_eq!(again.check_state("silent").status, Status::New);
+        again.expire(321.0);
+        assert!(again.pending(321.0).last().unwrap().text.contains("<b>silent</b> is down: no signal yet"));
         assert!(again.delete_check("extra") && !again.delete_check("job"));
-        assert!(!again.ping("extra", Signal::Success, "", 0.0));
+        assert!(!again.ping("extra", Signal::Success, "", false, 0.0));
     }
 
     #[test]
@@ -517,7 +611,7 @@ pub mod tests {
     #[test]
     fn messages_of_other_programs_cannot_push_out_alerts() {
         let mut core = core("notices");
-        core.ping("job", Signal::Fail, "", 0.0);
+        core.ping("job", Signal::Fail, "", false, 0.0);
         let accepted = (0..1000).filter(|_| core.message("x", 1.0)).count();
         assert_eq!(accepted, MAX_NOTICES);
         for _ in 0..MAX_QUEUE {

@@ -212,7 +212,7 @@ fn check_line(check: &Check, state: &CheckState, now: f64) -> String {
         None => {}
     }
     match (status, state.due) {
-        ("up", Some(due)) => parts.push(format!("next in {}", span(due - now))),
+        ("up" | "new", Some(due)) => parts.push(format!("next in {}", span(due - now))),
         ("late", Some(due)) => parts.push(format!("down in {}", span(due + check.grace.0 as f64 - now))),
         _ => {}
     }
@@ -411,7 +411,7 @@ mod tests {
     #[test]
     fn outside_texts_are_escaped() {
         let mut core = core("escape");
-        core.ping("job", Signal::Fail, "<b>&boom", 0.0);
+        core.ping("job", Signal::Fail, "<b>&boom", false, 0.0);
         let message = core.pending(0.0).remove(0).text;
         assert!(message.contains("&lt;b&gt;&amp;boom"), "{message}");
         assert!(plain(&message).contains("<b>&boom"));
@@ -422,7 +422,7 @@ mod tests {
         let mut core = core("views");
         assert!(status(&core, &Snapshot::default(), 0.0).contains("All is well"));
         assert!(checks(&core, None, 0.0).contains("Waiting"));
-        core.ping("job", Signal::Fail, "", 0.0);
+        core.ping("job", Signal::Fail, "", false, 0.0);
         core.measure(&[Some(99.0)], 0.0);
         core.measure(&[Some(99.0)], 60.0);
         let text = status(&core, &Snapshot::default(), 100.0);

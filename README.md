@@ -47,8 +47,14 @@ my-job
 curl -fsS -m 10 --retry 5 --retry-connrefused "$URL/$?"      # exit status: 0 success, else failure
 ```
 
-`$URL` is success, `$URL/fail` a failure, `$URL/log` a note only. A POST body of a failure is shown in
-the alert. The address contains a secret key.
+`$URL` is success, `$URL/fail` a failure, `$URL/log` a note only. The address contains a secret key.
+
+- **The reason:** the end of a POST body (1,500 characters) is shown in the alert of a failure:
+  `tail -n 20 my.log | curl -fsS -m 10 --data-binary @- "$URL/fail"`.
+- **Something new while the job is down already:** only the first failure gives a message.
+  `$URL/fail?notify=always` gives one every time.
+- **The first signal:** a new job gives no alert before its first signal, as at healthchecks.io. With
+  `expect_first: true` the first signal must come in time as well, so you hear of a job that never runs at all.
 
 The monitor listens on `127.0.0.1` only, so only jobs of the same server reach it. The connection is not
 encrypted: do not open the port to the internet.
@@ -87,7 +93,7 @@ without it the API is closed. `install.sh` makes one.
 
 `/api/v3/` follows the [management API of healthchecks.io](https://healthchecks.io/docs/api/) with these
 differences: the identifier of a job is its slug; the fields are `name`, `slug`, `tags`, `desc`,
-`timeout`, `grace`, `schedule`, `tz` and `unique` (`channels` and others are ignored). Jobs of the
+`timeout`, `grace`, `schedule`, `tz`, `expect_first` and `unique` (`channels` and others are ignored). Jobs of the
 configuration file can be read and paused, not changed. `level` is `info`, `success`, `warning` or `error`.
 
 ```bash
@@ -102,13 +108,21 @@ curl -sS -H "X-Api-Key: $KEY" --json '{"title": "New list", "message": "12 rows"
 A real script should not put the key in the command line, where other users can see it:
 `printf 'header = "X-Api-Key: %s"\n' "$KEY" | curl --config - ...`.
 
-To use it from the data project, see [docs/data-project.md](docs/data-project.md).
+## Move a project from healthchecks.io
+
+1. Create its jobs at `http://127.0.0.1:8085/api/v3/checks/` instead of `https://healthchecks.io/api/v3/checks/`,
+   with the `API_KEY` of this monitor.
+2. Let the jobs use the `ping_url` of each answer. Success, `/start`, `/fail`, `/log` and the answer `OK` stay the same.
+3. When every job has reported here, delete the old checks there. Otherwise they send "down" emails.
+4. Keep or make one check there for the watchdog, see below.
 
 ## When the whole server is down
 
-A monitor cannot report that its own server is down. Make an outside check, for example at
-healthchecks.io, add `WATCHDOG_URL=https://...` to `/etc/resource-monitor/secrets.env` and restart. The
-monitor calls it every `interval`, and the outside service alerts you when the calls stop.
+A monitor cannot report that its own server is down, or that Telegram does not accept its messages. Make
+**one** outside check, for example at healthchecks.io (period 5 minutes, grace 10 minutes), add
+`WATCHDOG_URL=https://...` to `/etc/resource-monitor/secrets.env` and restart. The monitor calls it every
+`interval`, and the outside service alerts you when the calls stop. They also stop while a message has been
+waiting for more than 10 minutes and alerts are not muted.
 
 ## Develop
 

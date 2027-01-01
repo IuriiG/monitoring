@@ -162,7 +162,10 @@ async fn serve(config: Arc<Config>, arguments: &Arguments) -> Result<(), String>
         }
         app.outbox.notify_one();
         // Tells an outside service that the monitor is alive, because it cannot report its own death.
-        if let Some(url) = &watchdog_url {
+        // If alerts reach nobody, this signal stops too, and the outside service says so.
+        if app.core().is_stuck(now()) {
+            warn!("no signal to the watchdog: messages have been waiting for more than 10 minutes");
+        } else if let Some(url) = &watchdog_url {
             let answer = watchdog.get(url).send().await.and_then(|r| r.error_for_status());
             if let Err(e) = answer {
                 warn!("watchdog signal failed: {}", e.without_url()); // the address is a secret

@@ -5,11 +5,13 @@
 //! /ping/KEY/CHECK/fail       the job failed
 //! /ping/KEY/CHECK/log        only a note
 //! /ping/KEY/CHECK/STATUS     exit status: 0 is success, 1-255 a failure
+//!
+//! A failure with ?notify=always is also reported if the check is down already. healthchecks.io ignores this.
 
 use axum::{
     Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, RawQuery, State},
     http::StatusCode,
     routing::get,
 };
@@ -31,11 +33,11 @@ fn parse_signal(text: &str) -> Option<Signal> {
     }
 }
 
-fn receive(app: &App, key: &str, name: &str, signal: &str, body: &[u8]) -> (StatusCode, &'static str) {
+fn receive(app: &App, key: &str, name: &str, signal: &str, always: bool, body: &[u8]) -> (StatusCode, &'static str) {
     let right_key = bool::from(key.as_bytes().ct_eq(app.ping_key.as_bytes()));
     let detail = String::from_utf8_lossy(body);
     match parse_signal(signal) {
-        Some(signal) if right_key && app.core().ping(name, signal, detail.trim(), now()) => {
+        Some(signal) if right_key && app.core().ping(name, signal, detail.trim(), always, now()) => {
             app.outbox.notify_one();
             (StatusCode::OK, "OK")
         }
@@ -46,10 +48,14 @@ fn receive(app: &App, key: &str, name: &str, signal: &str, body: &[u8]) -> (Stat
 /// GET also serves HEAD.
 pub fn router(app: App) -> Router {
     let plain = |State(app): State<App>, Path((key, name)): Path<(String, String)>, body: Bytes| async move {
-        receive(&app, &key, &name, "", &body)
+        receive(&app, &key, &name, "", false, &body)
     };
-    let signalled = |State(app): State<App>, Path((key, name, signal)): Path<(String, String, String)>, body: Bytes| async move {
-        receive(&app, &key, &name, &signal, &body)
+    let signalled = |State(app): State<App>,
+                     Path((key, name, signal)): Path<(String, String, String)>,
+                     RawQuery(query): RawQuery,
+                     body: Bytes| async move {
+        let always = query.is_some_and(|q| q.split('&').any(|part| part == "notify=always"));
+        receive(&app, &key, &name, &signal, always, &body)
     };
     Router::new()
         .route("/ping/{key}/{name}", get(plain).post(plain))
@@ -89,6 +95,9 @@ mod tests {
         assert_eq!(call("GET", "/ping/wrong/job", "").await, 404);
         assert_eq!(call("GET", "/ping/secret-key/other", "").await, 404);
         assert_eq!(call("GET", "/ping/secret-key/job/nonsense", "").await, 404);
-        assert!(app.core().pending(now())[0].text.contains("boom"));
+        assert_eq!(call("POST", "/ping/secret-key/job/fail", "the same").await, 200);
+        assert_eq!(call("POST", "/ping/secret-key/job/fail?x=1&notify=always", "news").await, 200);
+        let sent = app.core().pending(now());
+        assert!(sent.len() == 2 && sent[0].text.contains("boom") && sent[1].text.contains("news"), "{sent:?}");
     }
 }
